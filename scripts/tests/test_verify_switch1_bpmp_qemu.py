@@ -35,6 +35,7 @@ if os.environ.get("FAKE_UNLOCKED") == "1":
     sys.stdout.write("[boot/pki] UnlockedDev mode: unsigned kernel -> status=UnlockedDev (UNVERIFIED)\n")
 else:
     sys.stdout.write("[boot/pki] Verified Tier-0 kernel signature\n")
+sys.stdout.write("[sched] switches=8 timer_ticks=3 hook_ticks=2\n")
 if os.environ.get("FAKE_FATAL") == "1":
     sys.stdout.write("[DINOBOOT-STAGE1] FATAL: synthetic failure\n")
 else:
@@ -44,6 +45,10 @@ else:
         time.sleep(0.03)
     if os.environ.get("FAKE_IRQ") == "1":
         sys.stderr.write("Taking exception 5 [IRQ] on CPU 0\n")
+        sys.stderr.flush()
+        time.sleep(0.03)
+    if os.environ.get("FAKE_SVC") == "1":
+        sys.stderr.write("Taking exception 2 [SVC] on CPU 0\n")
         sys.stderr.flush()
         time.sleep(0.03)
     sys.stderr.write("0xffffffff800b8a38: mov x0, x0\n")
@@ -88,21 +93,25 @@ class TegraGateTests(unittest.TestCase):
         self.kernel.write_bytes(elf)
 
     def run_gate(self, *, fatal=False, marker=None, qemu_globals=(), unlocked=False,
-                 allow_unlocked_dev=False, irq=False, undef=False):
+                 allow_unlocked_dev=False, irq=False, svc=False, undef=False,
+                 require_irq=False, timeout="3"):
         out = self.root / "out"
         command = [sys.executable, str(GATE), "--qemu", str(self.qemu),
                    "--payload", str(self.payload), "--sd-image", str(self.sd),
                    "--kernel-elf", str(self.kernel), "--out-dir", str(out),
-                   "--timeout", "3"]
+                   "--timeout", timeout]
         if marker:
             command.extend(["--serial-marker", marker])
         if allow_unlocked_dev:
             command.append("--allow-unlocked-dev")
+        if require_irq:
+            command.append("--require-irq")
         for option in qemu_globals:
             command.extend(["--qemu-global", option])
         env = dict(os.environ, FAKE_FATAL="1" if fatal else "0",
                    FAKE_UNLOCKED="1" if unlocked else "0",
                    FAKE_IRQ="1" if irq else "0",
+                   FAKE_SVC="1" if svc else "0",
                    FAKE_UNDEF="1" if undef else "0")
         proc = subprocess.run(command, capture_output=True, text=True, env=env, timeout=8,
                               check=False)
@@ -116,6 +125,8 @@ class TegraGateTests(unittest.TestCase):
         self.assertTrue(receipt["markers"]["serial_milestone"])
         self.assertTrue(receipt["qmp_quit_sent"])
         self.assertEqual(receipt["qemu_exit"], 0)
+        self.assertEqual(receipt["scheduler_timer_ticks"], 3)
+        self.assertEqual(receipt["scheduler_hook_ticks"], 2)
         self.assertIn("snapshot=on", " ".join(receipt["command"]))
         self.assertNotIn("-global", receipt["command"])
         self.assertEqual(receipt["observed_boot_status"], "Verified")
@@ -139,13 +150,23 @@ class TegraGateTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertEqual(receipt["stop_reason"], "unexpected_boot_policy")
 
-    def test_irq_is_recorded_without_stopping_kernel_milestone(self):
-        proc, receipt = self.run_gate(irq=True, marker="[kernel] online")
+    def test_irq_and_svc_are_recorded_without_stopping_kernel_milestone(self):
+        proc, receipt = self.run_gate(irq=True, svc=True, require_irq=True,
+                                      marker="[kernel] online")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(receipt["stop_reason"], "kernel_serial_milestone")
-        self.assertEqual(receipt["exception_count"], 1)
-        self.assertEqual(receipt["exception_types"], ["IRQ"])
+        self.assertEqual(receipt["exception_count"], 2)
+        self.assertEqual(receipt["exception_types"], ["IRQ", "SVC"])
+        self.assertEqual(receipt["exception_counts_by_type"], {"IRQ": 1, "SVC": 1})
         self.assertFalse(receipt["markers"]["fatal_exception"])
+
+    def test_required_irq_cannot_be_inferred_from_serial_milestone(self):
+        proc, receipt = self.run_gate(require_irq=True, marker="[kernel] online",
+                                      timeout="0.3")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(receipt["stop_reason"], "watchdog_missing_irq")
+        self.assertTrue(receipt["markers"]["serial_milestone"])
+        self.assertEqual(receipt["exception_counts_by_type"], {})
 
     def test_undefined_instruction_stops_before_kernel_milestone(self):
         proc, receipt = self.run_gate(undef=True, marker="[kernel] online")

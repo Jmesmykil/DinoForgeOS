@@ -33,7 +33,10 @@ UNLOCKED_DEV_MARKER = (
     b"[boot/pki] UnlockedDev mode: unsigned kernel -> status=UnlockedDev (UNVERIFIED)"
 )
 EXCEPTION_LINE = re.compile(rb"Taking exception \d+ \[([^]]+)\] on CPU \d+")
-NORMAL_EXCEPTION_TYPES = {b"irq", b"fiq"}
+NORMAL_EXCEPTION_TYPES = {
+    b"irq", b"fiq", b"virtual irq", b"virtual fiq", b"svc",
+    b"secure monitor call", b"hypervisor call",
+}
 FATAL_MARKERS = (
     b"[DINOBOOT-BPMP] FATAL",
     b"[DINOBOOT-BPMP] PANIC",
@@ -151,7 +154,7 @@ async def stop_process(proc: asyncio.subprocess.Process, socket_path: Path) -> t
 
 async def observe(command: list[str], socket_path: Path, out_dir: Path, entry: int,
                   timeout: float, serial_marker: bytes | None,
-                  allow_unlocked_dev: bool) -> dict[str, object]:
+                  allow_unlocked_dev: bool, require_irq: bool) -> dict[str, object]:
     start = time.monotonic()
     proc = await asyncio.create_subprocess_exec(
         *command, stdin=asyncio.subprocess.DEVNULL,
@@ -171,6 +174,7 @@ async def observe(command: list[str], socket_path: Path, out_dir: Path, entry: i
     trace_line_tail = b""
     exception_count = 0
     exception_types: list[str] = []
+    exception_counts_by_type: dict[str, int] = {}
     byte_counts = {"serial": 0, "trace": 0}
     entry_marker = f"0x{entry:016x}:".encode()
     reason = "watchdog"
@@ -223,6 +227,9 @@ async def observe(command: list[str], socket_path: Path, out_dir: Path, entry: i
                             exception_type = match.group(1).decode("ascii", errors="replace")
                             if exception_type not in exception_types:
                                 exception_types.append(exception_type)
+                            exception_counts_by_type[exception_type] = (
+                                exception_counts_by_type.get(exception_type, 0) + 1
+                            )
                             markers["exception"] = True
                             if match.group(1).lower() not in NORMAL_EXCEPTION_TYPES:
                                 markers["fatal_exception"] = True
@@ -232,7 +239,9 @@ async def observe(command: list[str], socket_path: Path, out_dir: Path, entry: i
                     tasks[asyncio.create_task((proc.stdout if stream == "serial" else proc.stderr).read(16384))] = stream
                 boot_status_seen = (markers["unlocked_dev_unverified"] if allow_unlocked_dev
                                     else markers["tier0_verified"])
-                if reason == "watchdog" and markers["kernel_entry"] and boot_status_seen and not markers["fatal_exception"]:
+                irq_seen = exception_counts_by_type.get("IRQ", 0) > 0
+                if (reason == "watchdog" and markers["kernel_entry"] and boot_status_seen
+                        and not markers["fatal_exception"] and (not require_irq or irq_seen)):
                     if serial_marker is None:
                         reason = "unverified_kernel_entry" if allow_unlocked_dev else "signed_kernel_entry"
                     elif markers["serial_milestone"]:
@@ -250,10 +259,21 @@ async def observe(command: list[str], socket_path: Path, out_dir: Path, entry: i
                        "unverified_kernel_entry", "unverified_kernel_serial_milestone")
     observed_boot_status = ("Verified" if markers["tier0_verified"] else
                             "UnlockedDev (UNVERIFIED)" if markers["unlocked_dev_unverified"] else None)
+    if reason == "watchdog" and require_irq and markers["serial_milestone"]:
+        reason = "watchdog_missing_irq"
+    serial_bytes = (out_dir / "serial.log").read_bytes()
+    scheduler_line = re.search(
+        rb"\[sched\][^\r\n]*timer_ticks=(\d+)[^\r\n]*hook_ticks=(\d+)", serial_bytes
+    )
+    kernel_line = re.search(rb"\[kernel\][^\r\n]*bring-up complete \(ticks=(\d+)\)", serial_bytes)
     return {"result": "pass" if reason in success_reasons and returncode == 0 else "fail",
             "stop_reason": reason, "seconds": elapsed, "markers": markers,
             "observed_boot_status": observed_boot_status,
             "exception_count": exception_count, "exception_types": exception_types,
+            "exception_counts_by_type": exception_counts_by_type,
+            "scheduler_timer_ticks": int(scheduler_line.group(1)) if scheduler_line else None,
+            "scheduler_hook_ticks": int(scheduler_line.group(2)) if scheduler_line else None,
+            "kernel_completion_ticks": int(kernel_line.group(1)) if kernel_line else None,
             "bytes": byte_counts, "qmp_quit_sent": qmp_sent, "qemu_snapshot": snapshot,
             "qemu_exit": returncode}
 
@@ -266,6 +286,8 @@ def main() -> int:
     parser.add_argument("--serial-marker", help="optional unique kernel UART marker required after ELF entry")
     parser.add_argument("--allow-unlocked-dev", action="store_true",
                         help="require the exact UnlockedDev UART status for an unsigned local kernel")
+    parser.add_argument("--require-irq", action="store_true",
+                        help="also require a QEMU-observed CPU IRQ before passing the boot milestone")
     parser.add_argument("--qemu-global", action="append", default=[], metavar="DRIVER_PROPERTY",
                         help="optional QEMU -global driver=...,property=...,value=... (repeatable)")
     args = parser.parse_args()
@@ -296,7 +318,7 @@ def main() -> int:
         command[command.index("-qmp") + 1] = f"unix:{socket_path},server,nowait"
         marker = args.serial_marker.encode() if args.serial_marker else None
         result = asyncio.run(observe(command, socket_path, out_dir, entry, args.timeout,
-                                     marker, args.allow_unlocked_dev))
+                                     marker, args.allow_unlocked_dev, args.require_irq))
     receipt = {"scope": ("native_switch1_bpmp_to_unverified_dev_kernel_entry_in_tegra_qemu"
                          if args.allow_unlocked_dev else
                          "native_switch1_bpmp_to_signed_kernel_entry_in_tegra_qemu"),
@@ -305,6 +327,7 @@ def main() -> int:
                                          else "Verified Tier-0"),
                "kernel_entry": f"0x{entry:016x}",
                "serial_marker_required": args.serial_marker,
+               "irq_required": args.require_irq,
                "sha256": {"qemu": sha256_file(qemu), "payload": sha256_file(payload),
                           "sd_image": sha256_file(sd_image), "kernel_elf": sha256_file(kernel)},
                "command": command, **result,
