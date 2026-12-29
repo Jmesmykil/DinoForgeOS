@@ -181,6 +181,11 @@ jobs:
                   f"::error::{p} size {len(data)} bytes exceeds Switch 1 IRAM gate "
                   f"(max {SWITCH1_PAYLOAD_MAX_BYTES} bytes, strictly < {TEGRA_X1_IRAM_SPAN_BYTES} bytes Tegra X1 IRAM)"
               )
+          iram_entry = int.from_bytes(data[20:24], "little")
+          stack_top = int.from_bytes(data[24:28], "little")
+          image_end = iram_entry + len(data)
+          if iram_entry != 0x40010000 or stack_top > 0x40040000 or image_end > min(0x40040000, stack_top - 4096):
+              raise SystemExit(f"::error::{p} overlaps Switch 1 IRAM end or reserved stack")
 
           s1_data = s1.read_bytes()
           if len(s1_data) < 4096:

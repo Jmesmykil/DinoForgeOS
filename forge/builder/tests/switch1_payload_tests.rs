@@ -76,6 +76,11 @@ fn validate_bpmp_payload_accepts_iram_sized_stage0_and_verifies_crc() {
     let max_ok = make_valid_bpmp_stage0(SWITCH1_PAYLOAD_MAX_BYTES);
     assert!(validate_switch1_bpmp_payload(&max_ok).is_ok());
 
+    let mut stack_overlap = make_valid_bpmp_stage0(8192);
+    stack_overlap[24..28].copy_from_slice(&(SWITCH1_BPMP_IRAM_ENTRY + 8192 + 1024).to_le_bytes());
+    assert!(validate_switch1_bpmp_payload(&stack_overlap).unwrap_err()
+        .to_string().contains("overlaps IRAM end or reserved stack"));
+
     // Single-bit corruption must fail CRC32C check
     payload[100] ^= 0x01;
     assert!(validate_switch1_bpmp_payload(&payload).is_err());

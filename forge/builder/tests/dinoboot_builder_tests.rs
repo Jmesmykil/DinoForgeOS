@@ -114,6 +114,29 @@ fn emits_switch1_bpmp_payload_and_standalone_sd_bundle_never_elf_at_entry() {
 }
 
 #[test]
+fn rejects_v020_oversized_bpmp_payload_and_wait_loop_stage1() {
+    // v0.2.0 originally shipped a 7,483,847-byte payload at 0x4001_0000.
+    let oversized = vec![0u8; 7_483_847];
+    let error = validate_switch1_bpmp_payload(&oversized).unwrap_err();
+    assert!(error.to_string().contains("exceeds Tegra X1 IRAM"));
+
+    let above_safe_limit = vec![0u8; SWITCH1_PAYLOAD_MAX_BYTES + 1];
+    let error = validate_switch1_bpmp_payload(&above_safe_limit).unwrap_err();
+    assert!(error.to_string().contains("exceeds safe IRAM limit"));
+
+    let mut placeholder = vec![0u8; SWITCH1_STAGE1_MIN_BYTES];
+    placeholder[0..4].copy_from_slice(&SWITCH1_STAGE1_BRANCH_OVER_HEADER.to_le_bytes());
+    placeholder[0x38..0x3C].copy_from_slice(&SWITCH1_STAGE1_ARMD_MAGIC);
+    placeholder[0x40..0x44].copy_from_slice(&0xD503_4FDFu32.to_le_bytes());
+    for word in placeholder[0x5C..0x78].chunks_exact_mut(4) {
+        word.copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+    }
+    placeholder[0x78..0x7C].copy_from_slice(&0xD503_205Fu32.to_le_bytes());
+    let error = validate_switch1_stage1(&placeholder).unwrap_err();
+    assert!(error.to_string().contains("forbidden `wfe` NOP-sled"));
+}
+
+#[test]
 fn android_bootimg_v4_packs_executable_armd_stub_never_raw_elf_at_entry() {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let work = std::env::temp_dir().join(format!("df_abl_bootimg_test_{nanos}"));
