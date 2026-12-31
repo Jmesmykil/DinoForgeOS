@@ -19,14 +19,28 @@ pub extern "C" fn _start() -> ! {
     let mut state = ShellState::new();
     let _ = writeln!(out, "[shell/r3] DinoForgeOS Shell ready (PATH={}).", SHELL_PATH);
 
-    // The service manager starts userd and the persistent sessiond in unit order.
-    // Hardware boots must not wait for interactive demos or a QEMU-only endpoint.
+    // Start core OS daemons immediately before dropping to the interactive shell so
+    // physical hardware (Switch 1, handhelds, desktops) brings up `userd`, `serviced`,
+    // and the live `sessiond` compositor without stalling on QEMU-only demo commands.
     match spawn_background_ex(&state, "/services/serviced", "--daemon --spawn") {
         Ok(pid) => {
-            let _ = writeln!(out, "[init] started serviced --daemon --spawn (pid={})", pid);
+            let _ = writeln!(out, "[init] started /services/serviced --daemon --spawn (pid={})", pid);
         }
         Err(e) => {
-            let _ = writeln!(out, "[init] serviced launch failed: {}", e);
+            let _ = writeln!(out, "[init] /services/serviced --daemon --spawn skipped: {}", e);
+            for (svc_path, svc_args) in [
+                ("/services/userd", "--daemon"),
+                ("/services/sessiond", "--daemon"),
+            ] {
+                match spawn_background_ex(&state, svc_path, svc_args) {
+                    Ok(pid) => {
+                        let _ = writeln!(out, "[init] started {} {} (pid={})", svc_path, svc_args, pid);
+                    }
+                    Err(se) => {
+                        let _ = writeln!(out, "[init] {} {} skipped: {}", svc_path, svc_args, se);
+                    }
+                }
+            }
         }
     }
 
